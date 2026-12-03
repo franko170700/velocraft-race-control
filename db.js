@@ -92,8 +92,10 @@ function migrate() {
   const cols = db.prepare('PRAGMA table_info(missions)').all().map((c) => c.name);
   if (!cols.includes('published')) {
     db.exec('ALTER TABLE missions ADD COLUMN published INTEGER NOT NULL DEFAULT 0');
-    // keep stages that were already visible (they had an answer) visible after upgrade
     db.exec("UPDATE missions SET published = 1 WHERE answers != ''");
+  }
+  if (!cols.includes('answer_type')) {
+    db.exec("ALTER TABLE missions ADD COLUMN answer_type TEXT NOT NULL DEFAULT 'text'");
   }
 }
 migrate();
@@ -123,8 +125,8 @@ function seed() {
   setSetting('race_end_ts', '');
 
   const insMission = db.prepare(`
-    INSERT INTO missions (ord, title, area, difficulty, points, minutes, tour, scenario, task, question, hint, answers, published, created_at)
-    VALUES (@ord, @title, @area, @difficulty, @points, @minutes, @tour, @scenario, @task, @question, @hint, @answers, @published, @created_at)
+    INSERT INTO missions (ord, title, area, difficulty, points, minutes, tour, scenario, task, question, hint, answers, published, answer_type, created_at)
+    VALUES (@ord, @title, @area, @difficulty, @points, @minutes, @tour, @scenario, @task, @question, @hint, @answers, @published, @answer_type, @created_at)
   `);
 
   const missions = [
@@ -202,6 +204,28 @@ function seed() {
       answers: '7011 | 7,011 pc | 7,011 PC | 7011 pc | 7011 PC',
       published: 0,
     },
+    {
+      title: 'Close the Deal Before Friday',
+      area: 'Sales Order Management',
+      difficulty: 'Hard',
+      points: 15,
+      minutes: 5,
+      tour: 'Mission 6',
+      scenario:
+        "Lena Hoffmann slides a sticky note across your desk. Northside Bikes, one of VeloCraft's key Midwest retailers, saw the Grand Tour coverage and called in this morning — they want 10 M500 Bikes, and they want them exactly in 2 weeks.\n\nThe customer is already in the system, stock is confirmed, and the deal is clean. But Lena needs more than a verbal handshake before Friday's investor meeting. She needs an official order confirmation — printed, stamped, and ready to show the board that VeloCraft is converting the Grand Tour hype into real revenue.\n\nLena, grabbing her jacket: \"Tip: Northside Bikes is USCU_S15. Standard order, Sales Call as the reason, Customer group set as Speciality and ship it out of org 1710. Use Customer reference: NBK-M500-26. Then export me the PDF — I want something I can hold.\"",
+      task:
+        "1. Create a new sales order for customer USCU_S15 (Northside Bikes)\n2. Set order reason: Sales Call, Customer Group: Speciality, Sales Org: 1710\n3. Use Customer Reference: NBK-M500-26\n4. Add item MZ-FG-M500 (M500 Bike), quantity 10 PC\n5. Save and export the order confirmation as a PDF\n6. Upload the PDF below to verify",
+      question: "Create the sales order for Northside Bikes and upload your order confirmation PDF below.",
+      answers: JSON.stringify({
+        'Customer':         'Northside Bikes',
+        'Customer Number':  'USCU_S15',
+        'Product Code':     'MZ-FG-M500',
+        'Quantity':         '10 PC',
+        'Net Value':        '9,500',
+      }),
+      answer_type: 'pdf',
+      published: 0,
+    },
   ];
 
   missions.forEach((m, i) =>
@@ -219,6 +243,7 @@ function seed() {
       hint: '',
       answers: m.answers,
       published: m.published,
+      answer_type: m.answer_type || 'text',
       created_at: now,
     })
   );

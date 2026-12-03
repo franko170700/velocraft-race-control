@@ -3,12 +3,16 @@
 require('dotenv').config();
 const path = require('path');
 const express = require('express');
+const multer = require('multer');
+const pdfParse = require('pdf-parse');
 const { db, getSetting, setSetting } = require('./db');
 const { checkAnswer, missionIsLive, parseAnswerKeys, normalizeAnswer } = require('./util');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'velocraft';
+
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
@@ -133,6 +137,7 @@ function publicMission(m) {
     id: m.id, ord: m.ord, title: m.title, area: m.area, difficulty: m.difficulty,
     points: m.points, minutes: m.minutes, tour: m.tour, scenario: m.scenario, task: m.task,
     question: started ? m.question : null, questionLocked: !started,
+    answerType: m.answer_type || 'text',
   };
 }
 
@@ -290,7 +295,7 @@ app.get('/api/host/overview', requireAdmin, (req, res) => {
   const plannedMinutes = missions.reduce((s, m) => s + (m.minutes || 0), 0);
   res.json({
     clock: clockState(), plannedMinutes, targetMinutes: 60,
-    missions: missions.map((m) => ({ ...m, live: missionIsLive(m), answerCount: parseAnswerKeys(m.answers).length })),
+    missions: missions.map((m) => ({ ...m, live: missionIsLive(m), answerCount: m.answer_type === 'pdf' ? 1 : parseAnswerKeys(m.answers).length })),
     teams: db.prepare('SELECT * FROM teams ORDER BY id').all(),
     standings: standings(),
   });
@@ -425,6 +430,84 @@ app.post('/api/host/manual', requireAdmin, (req, res) => {
   const result = awardSolve(team, mission, now);
   broadcast('update', { reason: 'solve', teamName: team.name, missionTitle: mission.title, firstSolve: result.firstSolve });
   res.json({ correct: true, points: result.points, firstSolve: result.firstSolve });
+});
+
+// ---------------------------------------------------------------- PDF submit
+app.post('/api/submit-pdf', upload.single('file'), async (req, res) => {
+  try {
+    const { teamId, code, missionId } = req.body || {};
+    const team = verifyTeam(teamId, code);
+    if (!team) return res.status(401).json({ error: 'Wrong team code.' });
+
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
+
+    const now = Date.now();
+    const last = lastSubmit.get(team.id) || 0;
+    if (now - last < SUBMIT_COOLDOWN_MS) {
+      return res.status(429).json({ error: 'Slow down a moment before trying again.', cooldownMs: SUBMIT_COOLDOWN_MS - (now - last) });
+    }
+    lastSubmit.set(team.id, now);
+
+    const mission = db.prepare('SELECT * FROM missions WHERE id = ?').get(+missionId);
+    if (!mission || mission.answer_type !== 'pdf') return res.status(404).json({ error: 'Mission not found.' });
+    if (!raceStarted()) return res.status(403).json({ error: 'The race has not started yet.' });
+
+    const orderedAll = liveMissionsStmt.all();
+    const mIdx = orderedAll.findIndex((m) => m.id === mission.id);
+    if (mIdx > 0) {
+      const prevSolved = db.prepare('SELECT 1 FROM solves WHERE team_id = ? AND mission_id = ?').get(team.id, orderedAll[mIdx - 1].id);
+      if (!prevSolved) return res.status(403).json({ error: 'Complete the previous stage first.' });
+    }
+
+    if (db.prepare('SELECT 1 FROM solves WHERE team_id = ? AND mission_id = ?').get(team.id, mission.id)) {
+      return res.status(409).json({ error: 'You already solved this stage.' });
+    }
+
+    let pdfText;
+    try {
+      const parsed = await pdfParse(req.file.buffer);
+      pdfText = parsed.text.toLowerCase().replace(/\s+/g, ' ');
+    } catch (e) {
+      console.error('pdf-parse error:', e.message);
+      return res.status(400).json({ error: 'Could not read the PDF — make sure you upload a valid PDF file.' });
+    }
+
+    let expected;
+    try { expected = JSON.parse(mission.answers); } catch (_) {
+      return res.status(500).json({ error: 'Mission validation config is invalid.' });
+    }
+
+    const errors = Object.entries(expected)
+      .filter(([, value]) => !pdfText.includes(String(value).toLowerCase()))
+      .map(([field, value]) => ({ field, expected: value }));
+
+    db.prepare('INSERT INTO attempts (team_id, mission_id, answer, normalized, correct, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(team.id, mission.id, 'PDF upload', 'pdf', errors.length === 0 ? 1 : 0, now);
+
+    if (errors.length > 0) {
+      return res.json({ correct: false, errors });
+    }
+
+    if (!raceRunning()) {
+      db.prepare('INSERT INTO solves (team_id, mission_id, points, used_hint, is_first, solved_at) VALUES (?, ?, 0, 0, 0, ?)').run(team.id, mission.id, now);
+      broadcast('update', { reason: 'solve-late' });
+      return res.json({ correct: true, points: 0, note: 'Correct — but the race has ended, so no points.' });
+    }
+
+    const result = awardSolve(team, mission, now);
+    broadcast('update', { reason: 'solve', teamName: team.name, missionTitle: mission.title, firstSolve: result.firstSolve });
+    res.json({ correct: true, points: result.points, firstSolve: result.firstSolve });
+  } catch (err) {
+    console.error('submit-pdf unhandled error:', err.message, err.stack);
+    if (!res.headersSent) res.status(500).json({ error: 'Server error processing PDF — please try again.' });
+  }
+});
+
+// multer / upload error handler — must have 4 params to be treated as error middleware
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  const msg = (err && err.message) || 'File upload error.';
+  res.status(400).json({ error: msg });
 });
 
 // ---------------------------------------------------------------- page routes

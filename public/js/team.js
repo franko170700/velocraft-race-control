@@ -85,6 +85,12 @@ function missionCard(m, no) {
     qinner = `<div class="section-label">Verification question</div><div style="font-weight:600;margin:4px 0;">${esc(m.question)}</div>`;
     if (solved) {
       qinner += `<div class="solved-banner">✅ Solved — ${m.earnedPoints} pts</div>`;
+    } else if (m.answerType === 'pdf') {
+      qinner += `<div class="answer-row">
+          <input type="file" id="ans-${m.id}" accept=".pdf" ${canAnswer ? '' : 'disabled'} style="flex:1;" />
+          <button class="btn" data-submit="${m.id}" ${canAnswer ? '' : 'disabled'}>Upload PDF</button>
+        </div>
+        <div class="feedback" id="fb-${m.id}" style="white-space:pre-line;"></div>`;
     } else {
       qinner += `<div class="answer-row">
           <input type="text" id="ans-${m.id}" placeholder="Type the answer you found in SAP…" ${clockLocal.state === 'running' ? '' : 'disabled'} />
@@ -116,9 +122,55 @@ function missionCard(m, no) {
 
 function wireCard(m) {
   const sb = $(`[data-submit="${m.id}"]`);
-  if (sb) sb.onclick = () => submit(m.id);
+  if (sb) sb.onclick = () => m.answerType === 'pdf' ? submitPdf(m.id) : submit(m.id);
   const inp = $(`#ans-${m.id}`);
-  if (inp) inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(m.id); });
+  if (inp && m.answerType !== 'pdf') inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(m.id); });
+}
+
+async function submitPdf(missionId) {
+  const inp = $(`#ans-${missionId}`);
+  const fb = $(`#fb-${missionId}`);
+  if (!inp || !inp.files || !inp.files[0]) {
+    fb.className = 'feedback no'; fb.textContent = 'Select a PDF file first.'; return;
+  }
+  const file = inp.files[0];
+  if (!file.name.toLowerCase().endsWith('.pdf')) {
+    fb.className = 'feedback no'; fb.textContent = 'Please upload a PDF file.'; return;
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    fb.className = 'feedback no'; fb.textContent = 'File is too large (max 5 MB). Your SAP order confirmation should be well under that.'; return;
+  }
+  fb.className = 'feedback'; fb.textContent = 'Checking your PDF…';
+  const form = new FormData();
+  form.append('teamId', session.id);
+  form.append('code', session.code);
+  form.append('missionId', missionId);
+  form.append('file', file);
+  let res, data;
+  try {
+    res = await fetch('/api/submit-pdf', { method: 'POST', body: form });
+  } catch (netErr) {
+    console.error('[VeloCraft PDF] network error:', netErr);
+    fb.className = 'feedback no'; fb.textContent = 'Network error — check your connection and try again.'; return;
+  }
+  try {
+    data = await res.json();
+  } catch (jsonErr) {
+    console.error('[VeloCraft PDF] server returned non-JSON (HTTP ' + res.status + '):', jsonErr);
+    fb.className = 'feedback no'; fb.textContent = `Server error (HTTP ${res.status}) — please try again.`; return;
+  }
+  if (res.status === 429) { fb.className = 'feedback no'; fb.textContent = data.error; return; }
+  if (!res.ok) { fb.className = 'feedback no'; fb.textContent = data.error || 'Upload error — please try again.'; return; }
+  if (data.correct) {
+    fb.className = 'feedback ok';
+    fb.textContent = data.note ? data.note : `✅ Correct! +${data.points} pts${data.firstSolve ? ' · first to solve!' : ''}`;
+    if (!data.note || data.points) toast(`Correct! +${data.points} pts`);
+    refresh();
+  } else {
+    fb.className = 'feedback no';
+    const fields = (data.errors || []).map((e) => e.field).join(', ');
+    fb.textContent = `Incorrect PDF — missing values: ${fields}. Please fix and try again.`;
+  }
 }
 
 async function submit(missionId) {
